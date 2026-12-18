@@ -55,8 +55,8 @@ memory and about twenty more hours.
 `redo.sh` runs these scripts, which can also be run one by one (their
 usage is described at the start of each file):
 
-- `run.sh`: single-threaded construction and queries (main table and
-  space/time plots);
+- `run.sh`: single-threaded construction, and single and batched queries (main
+  table and space/time plots);
 - `large.sh`: large key sets (bumped keys, thread scaling, memory);
 - `spread.sh`: space over ten key sets;
 - `offline.sh`: offline construction;

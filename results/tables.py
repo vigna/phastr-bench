@@ -64,8 +64,10 @@ def configuration(c):
 def fmt(x, digits):
     return '--' if x is None else f'{x:.{digits}f}'
 
-# A row has the fields of the CSV of cmp
-Row = collections.namedtuple('Row', 'bits build query qmin qmax bmin bmax bumped')
+# A row has the fields of the CSV of cmp; the last three are None if batched
+# queries are not available (or if the file was written before they were added)
+Row = collections.namedtuple('Row', 'bits build query qmin qmax bmin bmax bumped batched bamin bamax',
+                             defaults=(None,) * 3)
 
 def load(file):
     """(first field, name, n) -> row, or None if the file is missing; the
@@ -77,7 +79,7 @@ def load(file):
     for line in open(path):
         p = line.strip().split(',')
         if len(p) >= 12 and p[1] == 'CSV':
-            rows[(int(p[0]), p[2], int(p[3]))] = Row(*[float(x) for x in p[4:12]])
+            rows[(int(p[0]), p[2], int(p[3]))] = Row(*[float(x) if x else None for x in p[4:15]])
     return rows
 
 run = load('run.csv')
@@ -90,12 +92,14 @@ for n, groups, multi in ((10**7, (T8, T10), False), (10**8, (L8, L10), True), (1
         continue
     print(f'% tab:1e{len(str(n)) - 1}')
     if multi:
-        print(r'\begin{tabular}{llrrrr}' '\n' r'\toprule' '\n'
-              r'& & & \multicolumn{2}{c}{build [ns/key]} & \\' '\n' r'\cmidrule(lr){4-5}' '\n'
-              rf'Method & Configuration & bits/key & 1 thread & {mt} threads & query [ns] \\')
+        print(r'\begin{tabular}{llrrrrr}' '\n' r'\toprule' '\n'
+              r'& & & \multicolumn{2}{c}{build [ns/key]} & \multicolumn{2}{c}{query [ns]} \\' '\n'
+              r'\cmidrule(lr){4-5}\cmidrule(lr){6-7}' '\n'
+              rf'Method & Configuration & bits/key & 1 thread & {mt} threads & single & batched \\')
     else:
-        print(r'\begin{tabular}{llrrr}' '\n' r'\toprule' '\n'
-              r'Method & Configuration & bits/key & build [ns/key] & query [ns] \\')
+        print(r'\begin{tabular}{llrrrr}' '\n' r'\toprule' '\n'
+              r'& & & & \multicolumn{2}{c}{query [ns]} \\' '\n' r'\cmidrule(lr){5-6}' '\n'
+              r'Method & Configuration & bits/key & build [ns/key] & single & batched \\')
     for g in groups:
         print(r'\midrule')
         for i, c in enumerate(g):
@@ -105,7 +109,7 @@ for n, groups, multi in ((10**7, (T8, T10), False), (10**8, (L8, L10), True), (1
             cells = [method(c[0]), configuration(c), fmt(r1 and r1.bits, 3), fmt(r1 and r1.build, 0)]
             if multi:
                 cells.append(fmt(rt and rt.build, 1))
-            cells.append(fmt(r1 and r1.query, 1))
+            cells += [fmt(r1 and r1.query, 1), fmt(r1 and r1.batched, 1)]
             print(' & '.join(cells) + r' \\')
     print(r'\bottomrule' '\n' r'\end{tabular}')
 
@@ -144,7 +148,10 @@ for c in T8 + T10:
         b = f'{r1.build:.1f} [{r1.bmin:.1f}-{r1.bmax:.1f}]'
         if rt is not None:
             b += f' / {rt.build:.1f} [{rt.bmin:.1f}-{rt.bmax:.1f}]'
-        out.append(f'n={n}: build {b}, query {r1.query:.1f} [{r1.qmin:.1f}-{r1.qmax:.1f}]')
+        q = f'{r1.query:.1f} [{r1.qmin:.1f}-{r1.qmax:.1f}]'
+        if r1.batched is not None:
+            q += f', batched {r1.batched:.2f} [{r1.bamin:.2f}-{r1.bamax:.2f}]'
+        out.append(f'n={n}: build {b}, query {q}')
     print(f'%   {name(c)}: ' + '; '.join(out))
 
 spread = load('spread.csv')

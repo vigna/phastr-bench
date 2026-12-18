@@ -27,13 +27,23 @@
 //! with `--hash xxh3`, with XXH3-64; all implementations use the same hash
 //! (PtrHash supports only GxHash).
 //!
+//! With `--order sequential`, the structures that can answer several queries
+//! at a time are timed also in this way: PHastR answers batches of
+//! `--batch` keys with `get_batch`, and PtrHash a stream of keys with
+//! `index_stream`, with a lookahead of 128 keys (the suggested value is 32,
+//! but on large key sets 128 is faster). The two times are measured by
+//! separate rounds, so batched queries do not affect the state of the caches
+//! when single queries are timed.
+//!
 //! Human-readable results go to stdout; machine-readable lines
 //! `CSV,<name>,<n>,<bits/key>,<build ns/key>,<query ns>,<query min>,<query
-//! max>,<build min>,<build max>,<bumped %>` go to stderr. The construction
+//! max>,<build min>,<build max>,<bumped %>,<batched query ns>,<batched query
+//! min>,<batched query max>` go to stderr (the last three fields are empty if
+//! batched queries are not timed). The construction
 //! time is the median of `--builds` constructions; the query time is the
 //! median of the interleaved rounds (or the best of the repetitions without
 //! `--interleave`), and the minimum and maximum are over the same rounds; the
-//! last field is the percentage of keys bumped from the first level.
+//! percentage of bumped keys refers to the first level.
 
 use clap::Parser;
 use dsi_progress_logger::no_logs;
@@ -126,6 +136,9 @@ struct Args {
     /// sequential (consecutive keys of the set, see `query_batch`).
     #[arg(long, default_value = "random")]
     order: String,
+    /// The number of keys in a batch of queries of PHastR.
+    #[arg(long, default_value_t = 1024)]
+    batch: usize,
     /// Queries PHastR with the generic code, rather than with the code with
     /// constant shifts used with four layouts (so that all numbers of
     /// layouts are queried by the same code).
@@ -133,8 +146,12 @@ struct Args {
     generic_queries: bool,
 }
 
-/// A built structure: name, statistics, and a function running a batch of
-/// queries (number of queries, round) and returning ns per query.
+/// A function running a round of queries (number of queries, round) and
+/// returning ns per query.
+type Bench<'a> = Box<dyn Fn(usize, u64) -> f64 + 'a>;
+
+/// A built structure: name, statistics, and functions running a round of
+/// single queries and, if available, of batched queries.
 struct Entry<'a> {
     name: String,
     n: usize,
@@ -144,7 +161,8 @@ struct Entry<'a> {
     /// Percentage of keys bumped from the first level.
     bumped: f64,
     extra: String,
-    bench: Box<dyn Fn(usize, u64) -> f64 + 'a>,
+    bench: Bench<'a>,
+    batch_bench: Option<Bench<'a>>,
 }
 
 /// Builds a structure the given number of times, dropping each structure
@@ -209,17 +227,71 @@ fn query_batch<T: Copy>(
     t.elapsed().as_secs_f64() * 1e9 / queries as f64
 }
 
-/// Reports a structure, given its query time and the minimum and maximum
-/// query time.
-fn report(e: &Entry, q: [f64; 3]) {
+/// Runs a round of batched queries, as [`query_batch`] does in sequential
+/// order, and returns ns per query.
+///
+/// The function receives consecutive nonempty slices of at most `len` keys,
+/// and returns the sum of the outputs.
+#[inline(always)]
+fn query_slices<T>(
+    keys: &[T],
+    queries: usize,
+    round: u64,
+    len: usize,
+    mut f: impl FnMut(&[T]) -> usize,
+) -> f64 {
+    let n = keys.len();
+    let mut acc = 0usize;
+    let mut i = ((round as u128 * queries as u128) % n as u128) as usize;
+    let mut left = queries;
+    let t = Instant::now();
+    while left > 0 {
+        let end = n.min(i + len.min(left));
+        acc = acc.wrapping_add(f(&keys[i..end]));
+        left -= end - i;
+        i = if end == n { 0 } else { end };
+    }
+    std::hint::black_box(acc);
+    t.elapsed().as_secs_f64() * 1e9 / queries as f64
+}
+
+/// The lookahead of the streamed queries of PtrHash.
+const PTR_LOOKAHEAD: usize = 128;
+
+/// Runs the given number of rounds of queries on all structures, interleaving
+/// them, and returns for each structure the times in increasing order.
+fn rounds(benches: &[Option<&Bench>], rounds: u64, queries: usize) -> Vec<Vec<f64>> {
+    let mut times = vec![vec![]; benches.len()];
+    for r in 0..rounds {
+        for (b, t) in benches.iter().zip(&mut times) {
+            if let Some(b) = b {
+                t.push(b(queries, r));
+            }
+        }
+    }
+    for t in &mut times {
+        t.sort_by(f64::total_cmp);
+    }
+    times
+}
+
+/// Reports a structure, given its query time, the minimum and maximum query
+/// time, and the same values for batched queries, if available.
+fn report(e: &Entry, q: [f64; 3], batched: Option<[f64; 3]>) {
     let (name, n, bits, [build, bmin, bmax], bumped) = (&e.name, e.n, e.bits, e.build, e.bumped);
     let [q, qmin, qmax] = q;
     println!(
-        "{name:44} {bits:.4} bits/key  build {build:7.1} ns/key [min {bmin:.1} max {bmax:.1}]  query {q:6.1} ns [min {qmin:.1} max {qmax:.1}]  bumped {bumped:.2}%{}",
+        "{name:44} {bits:.4} bits/key  build {build:7.1} ns/key [min {bmin:.1} max {bmax:.1}]  query {q:6.1} ns [min {qmin:.1} max {qmax:.1}]{}  bumped {bumped:.2}%{}",
+        batched.map_or(String::new(), |[q, min, max]| format!(
+            "  batched {q:.2} ns [min {min:.2} max {max:.2}]"
+        )),
         e.extra
     );
     eprintln!(
-        "CSV,{name},{n},{bits:.4},{build:.1},{q:.1},{qmin:.1},{qmax:.1},{bmin:.1},{bmax:.1},{bumped:.2}"
+        "CSV,{name},{n},{bits:.4},{build:.1},{q:.1},{qmin:.1},{qmax:.1},{bmin:.1},{bmax:.1},{bumped:.2},{}",
+        batched.map_or(",,".to_string(), |[q, min, max]| format!(
+            "{q:.2},{min:.2},{max:.2}"
+        ))
     );
 }
 
@@ -281,6 +353,7 @@ fn ref_run_h<
         bumped: 100.0 * bumped as f64 / keys.len() as f64,
         extra: String::new(),
         bench: Box::new(move |q, r| query_batch(keys, q, r, sequential, |k| f.get(&k))),
+        batch_bench: None,
     }
 }
 
@@ -329,7 +402,13 @@ impl ptr_hash::hash::KeyHasher<u64> for PtrGx {
 }
 
 /// Builds PtrHash (see the module documentation for the variants).
-fn ptr_run<'a>(keys: &'a [u64], variant: &str, lam: Option<f64>, a: &Args, name: &str) -> Entry<'a> {
+fn ptr_run<'a>(
+    keys: &'a [u64],
+    variant: &str,
+    lam: Option<f64>,
+    a: &Args,
+    name: &str,
+) -> Entry<'a> {
     assert_eq!(a.hash, "gx", "PtrHash is supported only with GxHash");
     macro_rules! go {
         ($ty:ty, $params:expr) => {{
@@ -338,6 +417,17 @@ fn ptr_run<'a>(keys: &'a [u64], variant: &str, lam: Option<f64>, a: &Args, name:
                 params.lambda = lam;
             }
             let (f, build) = timed_builds(a.builds, keys.len(), || <$ty>::new(keys, params));
+            // Shared by the two functions running queries
+            let f = std::rc::Rc::new(f);
+            // Streamed queries must return the values of single queries (the
+            // iterator returned by index_stream implements only fold)
+            let m = keys.len().min(1 << 20);
+            f.index_stream::<PTR_LOOKAHEAD, _>(&keys[..m])
+                .fold(0, |i, v| {
+                    assert_eq!(v, f.index(&keys[i]));
+                    i + 1
+                });
+            let g = f.clone();
             // Pilots and remapping (the Elias-Fano remapping does not
             // implement MemSize; the other fields take a few bytes)
             let (pilots, remap) = f.bits_per_element();
@@ -355,6 +445,14 @@ fn ptr_run<'a>(keys: &'a [u64], variant: &str, lam: Option<f64>, a: &Args, name:
                 bumped: 0.0,
                 extra: format!("  remapped {:.2}%", 100.0 * remapped as f64 / n as f64),
                 bench: Box::new(move |q, r| query_batch(keys, q, r, sequential, |k| f.index(&k))),
+                batch_bench: sequential.then(|| -> Bench {
+                    Box::new(move |q, r| {
+                        query_slices(keys, q, r, usize::MAX >> 1, |s| {
+                            g.index_stream::<PTR_LOOKAHEAD, _>(s)
+                                .fold(0, usize::wrapping_add)
+                        })
+                    })
+                }),
             }
         }};
     }
@@ -400,22 +498,32 @@ fn sux_run_u<'a>(keys: &'a [u64], b: PHastRBuilder, a: &Args, name: &str) -> Ent
     }
 }
 
-/// Verifies that a function is a bijection, counts the bumped keys, and
-/// returns the entry for the function.
+/// Verifies that a function is a bijection and that batched queries return
+/// the values of single queries, counts the bumped keys, and returns the
+/// entry for the function.
 macro_rules! sux_entry {
     ($keys:expr, $f:expr, $build:expr, $a:expr, $name:expr) => {{
         let (keys, f, build, a, name) = ($keys, $f, $build, $a, $name);
         let bits = f.mem_size(SizeFlags::default()) as f64 * 8.0 / keys.len() as f64;
         let mut seen = vec![false; keys.len()];
-        for k in keys {
-            let v = f.get(*k);
-            assert!(!seen[v], "duplicate output {v}");
-            seen[v] = true;
+        let mut values = vec![0; a.batch];
+        for keys in keys.chunks(a.batch) {
+            let values = &mut values[..keys.len()];
+            f.get_batch(keys, values);
+            for (k, &v) in keys.iter().zip(&*values) {
+                assert_eq!(v, f.get(*k));
+                assert!(!seen[v], "duplicate output {v}");
+                seen[v] = true;
+            }
         }
         drop(seen);
         let bumped = keys.iter().filter(|&&k| f.is_bumped(k)).count();
         let extra = format!("  levels {}", f.num_levels());
         let sequential = a.order == "sequential";
+        // Shared by the two functions running queries
+        let f = std::rc::Rc::new(f);
+        let g = f.clone();
+        let batch = a.batch;
         Entry {
             name: name.to_string(),
             n: keys.len(),
@@ -424,6 +532,16 @@ macro_rules! sux_entry {
             bumped: 100.0 * bumped as f64 / keys.len() as f64,
             extra,
             bench: Box::new(move |q, r| query_batch(keys, q, r, sequential, |k| f.get(k))),
+            batch_bench: sequential.then(|| -> Bench {
+                Box::new(move |q, r| {
+                    let mut values = vec![0; batch];
+                    query_slices(keys, q, r, batch, |s| {
+                        let values = &mut values[..s.len()];
+                        g.get_batch(s, values);
+                        values.iter().fold(0, |a, &v| a.wrapping_add(v))
+                    })
+                })
+            }),
         }
     }};
 }
@@ -441,7 +559,11 @@ fn sux_run_k<
     let (f, build) = timed_builds(a.builds, keys.len(), || -> PHastR<K, D> {
         PHastR::try_par_new_with_builder(keys, b.clone(), no_logs![]).unwrap()
     });
-    let f = if a.generic_queries { f.generic_queries() } else { f };
+    let f = if a.generic_queries {
+        f.generic_queries()
+    } else {
+        f
+    };
     sux_entry!(keys, f, build, a, name)
 }
 
@@ -456,7 +578,11 @@ fn sux_run_k_u<'a, K: ToSig<[u64; 1]> + Copy + Sync + 'a>(
             PHastR::try_par_new_with_builder(keys, b.clone(), no_logs![]).unwrap();
         f.try_into_unaligned().unwrap()
     });
-    let f = if a.generic_queries { f.generic_queries() } else { f };
+    let f = if a.generic_queries {
+        f.generic_queries()
+    } else {
+        f
+    };
     sux_entry!(keys, f, build, a, name)
 }
 
@@ -467,6 +593,7 @@ fn main() {
         "unknown order {}",
         a.order
     );
+    assert!(a.batch > 0, "batches cannot be empty");
     let keys: Vec<u64> = (0..a.n as u64)
         .map(|i| {
             (i + a.key_seed.wrapping_mul(1 << 40)).wrapping_mul(0x9e3779b97f4a7c15) ^ 0x1234567
@@ -524,25 +651,23 @@ fn main() {
         };
         if a.interleave == 0 {
             // Time right away, keeping the best of the repetitions
-            let mut t: Vec<f64> = (0..a.repeats.max(1) as u64)
-                .map(|r| (e.bench)(a.queries, r))
-                .collect();
-            t.sort_by(f64::total_cmp);
-            report(&e, [t[0], t[0], t[t.len() - 1]]);
+            let repeats = a.repeats.max(1) as u64;
+            let best = |t: &Vec<f64>| [t[0], t[0], t[t.len() - 1]];
+            let t = rounds(&[Some(&e.bench)], repeats, a.queries);
+            let b = rounds(&[e.batch_bench.as_ref()], repeats, a.queries);
+            report(&e, best(&t[0]), (!b[0].is_empty()).then(|| best(&b[0])));
         } else {
             entries.push(e);
         }
     }
     if a.interleave > 0 {
-        let mut times = vec![vec![]; entries.len()];
-        for r in 0..a.interleave as u64 {
-            for (e, t) in entries.iter().zip(times.iter_mut()) {
-                t.push((e.bench)(a.queries, r));
-            }
-        }
-        for (e, t) in entries.iter().zip(times.iter_mut()) {
-            t.sort_by(f64::total_cmp);
-            report(e, [t[t.len() / 2], t[0], t[t.len() - 1]]);
+        let median = |t: &Vec<f64>| [t[t.len() / 2], t[0], t[t.len() - 1]];
+        let single: Vec<_> = entries.iter().map(|e| Some(&e.bench)).collect();
+        let batched: Vec<_> = entries.iter().map(|e| e.batch_bench.as_ref()).collect();
+        let single = rounds(&single, a.interleave as u64, a.queries);
+        let batched = rounds(&batched, a.interleave as u64, a.queries);
+        for ((e, t), b) in entries.iter().zip(&single).zip(&batched) {
+            report(e, median(t), (!b.is_empty()).then(|| median(b)));
         }
     }
 }

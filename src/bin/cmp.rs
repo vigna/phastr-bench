@@ -146,12 +146,17 @@ struct Args {
     generic_queries: bool,
 }
 
-/// A function running a round of queries (number of queries, round) and
-/// returning ns per query.
-type Bench<'a> = Box<dyn Fn(usize, u64) -> f64 + 'a>;
+/// A function running a round of queries (number of queries, round, whether
+/// queries are batched) and returning ns per query.
+///
+/// The function must own the structure, rather than share it (e.g., by an
+/// `Rc`) with another function: otherwise, the compiler cannot assume that the
+/// fields of the structure do not change between queries, and loads them again
+/// at each query.
+type Bench<'a> = Box<dyn Fn(usize, u64, bool) -> f64 + 'a>;
 
-/// A built structure: name, statistics, and functions running a round of
-/// single queries and, if available, of batched queries.
+/// A built structure: name, statistics, and a function running a round of
+/// queries.
 struct Entry<'a> {
     name: String,
     n: usize,
@@ -162,7 +167,8 @@ struct Entry<'a> {
     bumped: f64,
     extra: String,
     bench: Bench<'a>,
-    batch_bench: Option<Bench<'a>>,
+    /// Whether batched queries are available.
+    batched: bool,
 }
 
 /// Builds a structure the given number of times, dropping each structure
@@ -258,14 +264,15 @@ fn query_slices<T>(
 /// The lookahead of the streamed queries of PtrHash.
 const PTR_LOOKAHEAD: usize = 128;
 
-/// Runs the given number of rounds of queries on all structures, interleaving
-/// them, and returns for each structure the times in increasing order.
-fn rounds(benches: &[Option<&Bench>], rounds: u64, queries: usize) -> Vec<Vec<f64>> {
-    let mut times = vec![vec![]; benches.len()];
+/// Runs the given number of rounds of queries on all structures (if batched,
+/// on those for which batched queries are available), interleaving them, and
+/// returns for each structure the times in increasing order.
+fn rounds(entries: &[Entry], rounds: u64, queries: usize, batched: bool) -> Vec<Vec<f64>> {
+    let mut times = vec![vec![]; entries.len()];
     for r in 0..rounds {
-        for (b, t) in benches.iter().zip(&mut times) {
-            if let Some(b) = b {
-                t.push(b(queries, r));
+        for (e, t) in entries.iter().zip(&mut times) {
+            if !batched || e.batched {
+                t.push((e.bench)(queries, r, batched));
             }
         }
     }
@@ -352,8 +359,8 @@ fn ref_run_h<
         build,
         bumped: 100.0 * bumped as f64 / keys.len() as f64,
         extra: String::new(),
-        bench: Box::new(move |q, r| query_batch(keys, q, r, sequential, |k| f.get(&k))),
-        batch_bench: None,
+        bench: Box::new(move |q, r, _| query_batch(keys, q, r, sequential, |k| f.get(&k))),
+        batched: false,
     }
 }
 
@@ -417,8 +424,6 @@ fn ptr_run<'a>(
                 params.lambda = lam;
             }
             let (f, build) = timed_builds(a.builds, keys.len(), || <$ty>::new(keys, params));
-            // Shared by the two functions running queries
-            let f = std::rc::Rc::new(f);
             // Streamed queries must return the values of single queries (the
             // iterator returned by index_stream implements only fold)
             let m = keys.len().min(1 << 20);
@@ -427,7 +432,6 @@ fn ptr_run<'a>(
                     assert_eq!(v, f.index(&keys[i]));
                     i + 1
                 });
-            let g = f.clone();
             // Pilots and remapping (the Elias-Fano remapping does not
             // implement MemSize; the other fields take a few bytes)
             let (pilots, remap) = f.bits_per_element();
@@ -444,15 +448,17 @@ fn ptr_run<'a>(
                 build,
                 bumped: 0.0,
                 extra: format!("  remapped {:.2}%", 100.0 * remapped as f64 / n as f64),
-                bench: Box::new(move |q, r| query_batch(keys, q, r, sequential, |k| f.index(&k))),
-                batch_bench: sequential.then(|| -> Bench {
-                    Box::new(move |q, r| {
+                bench: Box::new(move |q, r, batched| {
+                    if batched {
                         query_slices(keys, q, r, usize::MAX >> 1, |s| {
-                            g.index_stream::<PTR_LOOKAHEAD, _>(s)
+                            f.index_stream::<PTR_LOOKAHEAD, _>(s)
                                 .fold(0, usize::wrapping_add)
                         })
-                    })
+                    } else {
+                        query_batch(keys, q, r, sequential, |k| f.index(&k))
+                    }
                 }),
+                batched: sequential,
             }
         }};
     }
@@ -520,9 +526,6 @@ macro_rules! sux_entry {
         let bumped = keys.iter().filter(|&&k| f.is_bumped(k)).count();
         let extra = format!("  levels {}", f.num_levels());
         let sequential = a.order == "sequential";
-        // Shared by the two functions running queries
-        let f = std::rc::Rc::new(f);
-        let g = f.clone();
         let batch = a.batch;
         Entry {
             name: name.to_string(),
@@ -531,17 +534,19 @@ macro_rules! sux_entry {
             build,
             bumped: 100.0 * bumped as f64 / keys.len() as f64,
             extra,
-            bench: Box::new(move |q, r| query_batch(keys, q, r, sequential, |k| f.get(k))),
-            batch_bench: sequential.then(|| -> Bench {
-                Box::new(move |q, r| {
+            bench: Box::new(move |q, r, batched| {
+                if batched {
                     let mut values = vec![0; batch];
                     query_slices(keys, q, r, batch, |s| {
                         let values = &mut values[..s.len()];
-                        g.get_batch(s, values);
+                        f.get_batch(s, values);
                         values.iter().fold(0, |a, &v| a.wrapping_add(v))
                     })
-                })
+                } else {
+                    query_batch(keys, q, r, sequential, |k| f.get(k))
+                }
             }),
+            batched: sequential,
         }
     }};
 }
@@ -653,21 +658,20 @@ fn main() {
             // Time right away, keeping the best of the repetitions
             let repeats = a.repeats.max(1) as u64;
             let best = |t: &Vec<f64>| [t[0], t[0], t[t.len() - 1]];
-            let t = rounds(&[Some(&e.bench)], repeats, a.queries);
-            let b = rounds(&[e.batch_bench.as_ref()], repeats, a.queries);
-            report(&e, best(&t[0]), (!b[0].is_empty()).then(|| best(&b[0])));
+            let e = std::slice::from_ref(&e);
+            let t = rounds(e, repeats, a.queries, false);
+            let b = rounds(e, repeats, a.queries, true);
+            report(&e[0], best(&t[0]), e[0].batched.then(|| best(&b[0])));
         } else {
             entries.push(e);
         }
     }
     if a.interleave > 0 {
         let median = |t: &Vec<f64>| [t[t.len() / 2], t[0], t[t.len() - 1]];
-        let single: Vec<_> = entries.iter().map(|e| Some(&e.bench)).collect();
-        let batched: Vec<_> = entries.iter().map(|e| e.batch_bench.as_ref()).collect();
-        let single = rounds(&single, a.interleave as u64, a.queries);
-        let batched = rounds(&batched, a.interleave as u64, a.queries);
+        let single = rounds(&entries, a.interleave as u64, a.queries, false);
+        let batched = rounds(&entries, a.interleave as u64, a.queries, true);
         for ((e, t), b) in entries.iter().zip(&single).zip(&batched) {
-            report(e, median(t), (!b.is_empty()).then(|| median(b)));
+            report(e, median(t), e.batched.then(|| median(b)));
         }
     }
 }

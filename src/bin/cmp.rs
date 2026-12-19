@@ -233,6 +233,22 @@ fn query_batch<T: Copy>(
     t.elapsed().as_secs_f64() * 1e9 / queries as f64
 }
 
+/// Runs a round of single queries on a structure (see [`query_batch`]).
+///
+/// This function is not inlined, so that the loop is compiled in isolation,
+/// and the compiler knows that the structure does not change during the loop.
+#[inline(never)]
+fn single<T: Copy, F>(
+    f: &F,
+    keys: &[T],
+    queries: usize,
+    round: u64,
+    sequential: bool,
+    get: impl Fn(&F, T) -> usize,
+) -> f64 {
+    query_batch(keys, queries, round, sequential, |k| get(f, k))
+}
+
 /// Runs a round of batched queries, as [`query_batch`] does in sequential
 /// order, and returns ns per query.
 ///
@@ -359,7 +375,7 @@ fn ref_run_h<
         build,
         bumped: 100.0 * bumped as f64 / keys.len() as f64,
         extra: String::new(),
-        bench: Box::new(move |q, r, _| query_batch(keys, q, r, sequential, |k| f.get(&k))),
+        bench: Box::new(move |q, r, _| single(&f, keys, q, r, sequential, |f, k| f.get(&k))),
         batched: false,
     }
 }
@@ -455,7 +471,7 @@ fn ptr_run<'a>(
                                 .fold(0, usize::wrapping_add)
                         })
                     } else {
-                        query_batch(keys, q, r, sequential, |k| f.index(&k))
+                        single(&f, keys, q, r, sequential, |f, k| f.index(&k))
                     }
                 }),
                 batched: sequential,
@@ -543,7 +559,7 @@ macro_rules! sux_entry {
                         values.iter().fold(0, |a, &v| a.wrapping_add(v))
                     })
                 } else {
-                    query_batch(keys, q, r, sequential, |k| f.get(k))
+                    single(&f, keys, q, r, sequential, |f, k| f.get(k))
                 }
             }),
             batched: sequential,

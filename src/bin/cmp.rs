@@ -27,19 +27,19 @@
 //! with `--hash xxh3`, with XXH3-64; all implementations use the same hash
 //! (PtrHash supports only GxHash).
 //!
-//! With `--order sequential`, the structures that can answer several queries
-//! at a time are timed also in this way: PHastR answers batches of
-//! `--batch` keys with `get_batch`, and PtrHash a stream of keys with
-//! `index_stream`, with a lookahead of 128 keys (the suggested value is 32,
-//! but on large key sets 128 is faster). The two times are measured by
-//! separate rounds, so batched queries do not affect the state of the caches
-//! when single queries are timed.
+//! With `--order sequential`, the structures that can answer a stream of
+//! queries, prefetching the data needed by the following ones, are timed also
+//! in this way: PHastR with `get_stream`, and PtrHash with `index_stream`,
+//! with a lookahead of 128 keys (the suggested value is 32, but on large key
+//! sets 128 is faster). The two times are measured by separate rounds, so
+//! streamed queries do not affect the state of the caches when single queries
+//! are timed.
 //!
 //! Human-readable results go to stdout; machine-readable lines
 //! `CSV,<name>,<n>,<bits/key>,<build ns/key>,<query ns>,<query min>,<query
-//! max>,<build min>,<build max>,<bumped %>,<batched query ns>,<batched query
-//! min>,<batched query max>` go to stderr (the last three fields are empty if
-//! batched queries are not timed). The construction
+//! max>,<build min>,<build max>,<bumped %>,<streamed query ns>,<streamed query
+//! min>,<streamed query max>` go to stderr (the last three fields are empty if
+//! streamed queries are not timed). The construction
 //! time is the median of `--builds` constructions; the query time is the
 //! median of the interleaved rounds (or the best of the repetitions without
 //! `--interleave`), and the minimum and maximum are over the same rounds; the
@@ -136,9 +136,6 @@ struct Args {
     /// sequential (consecutive keys of the set, see `query_batch`).
     #[arg(long, default_value = "random")]
     order: String,
-    /// The number of keys in a batch of queries of PHastR.
-    #[arg(long, default_value_t = 1024)]
-    batch: usize,
     /// Queries PHastR with the generic code, rather than with the code with
     /// constant shifts used with four layouts (so that all numbers of
     /// layouts are queried by the same code).
@@ -147,7 +144,7 @@ struct Args {
 }
 
 /// A function running a round of queries (number of queries, round, whether
-/// queries are batched) and returning ns per query.
+/// queries are streamed) and returning ns per query.
 ///
 /// The function must own the structure, rather than share it (e.g., by an
 /// `Rc`) with another function: otherwise, the compiler cannot assume that the
@@ -167,8 +164,8 @@ struct Entry<'a> {
     bumped: f64,
     extra: String,
     bench: Bench<'a>,
-    /// Whether batched queries are available.
-    batched: bool,
+    /// Whether streamed queries are available.
+    streamed: bool,
 }
 
 /// Builds a structure the given number of times, dropping each structure
@@ -249,18 +246,21 @@ fn single<T: Copy, F>(
     query_batch(keys, queries, round, sequential, |k| get(f, k))
 }
 
-/// Runs a round of batched queries, as [`query_batch`] does in sequential
-/// order, and returns ns per query.
+/// Runs a round of streamed queries on a structure, as [`query_batch`] does in
+/// sequential order, and returns ns per query.
 ///
-/// The function receives consecutive nonempty slices of at most `len` keys,
-/// and returns the sum of the outputs.
-#[inline(always)]
-fn query_slices<T>(
+/// The function receives a structure and a slice of consecutive keys, and
+/// returns the sum of the outputs. The round is made of a single stream,
+/// unless it continues from the first key after the last one.
+///
+/// This function is not inlined for the same reason as [`single`].
+#[inline(never)]
+fn streamed<T, F>(
+    f: &F,
     keys: &[T],
     queries: usize,
     round: u64,
-    len: usize,
-    mut f: impl FnMut(&[T]) -> usize,
+    sum: impl Fn(&F, &[T]) -> usize,
 ) -> f64 {
     let n = keys.len();
     let mut acc = 0usize;
@@ -268,10 +268,10 @@ fn query_slices<T>(
     let mut left = queries;
     let t = Instant::now();
     while left > 0 {
-        let end = n.min(i + len.min(left));
-        acc = acc.wrapping_add(f(&keys[i..end]));
+        let end = n.min(i + left);
+        acc = acc.wrapping_add(sum(f, &keys[i..end]));
         left -= end - i;
-        i = if end == n { 0 } else { end };
+        i = 0;
     }
     std::hint::black_box(acc);
     t.elapsed().as_secs_f64() * 1e9 / queries as f64
@@ -280,15 +280,15 @@ fn query_slices<T>(
 /// The lookahead of the streamed queries of PtrHash.
 const PTR_LOOKAHEAD: usize = 128;
 
-/// Runs the given number of rounds of queries on all structures (if batched,
-/// on those for which batched queries are available), interleaving them, and
+/// Runs the given number of rounds of queries on all structures (if streamed,
+/// on those for which streamed queries are available), interleaving them, and
 /// returns for each structure the times in increasing order.
-fn rounds(entries: &[Entry], rounds: u64, queries: usize, batched: bool) -> Vec<Vec<f64>> {
+fn rounds(entries: &[Entry], rounds: u64, queries: usize, streamed: bool) -> Vec<Vec<f64>> {
     let mut times = vec![vec![]; entries.len()];
     for r in 0..rounds {
         for (e, t) in entries.iter().zip(&mut times) {
-            if !batched || e.batched {
-                t.push((e.bench)(queries, r, batched));
+            if !streamed || e.streamed {
+                t.push((e.bench)(queries, r, streamed));
             }
         }
     }
@@ -299,20 +299,20 @@ fn rounds(entries: &[Entry], rounds: u64, queries: usize, batched: bool) -> Vec<
 }
 
 /// Reports a structure, given its query time, the minimum and maximum query
-/// time, and the same values for batched queries, if available.
-fn report(e: &Entry, q: [f64; 3], batched: Option<[f64; 3]>) {
+/// time, and the same values for streamed queries, if available.
+fn report(e: &Entry, q: [f64; 3], streamed: Option<[f64; 3]>) {
     let (name, n, bits, [build, bmin, bmax], bumped) = (&e.name, e.n, e.bits, e.build, e.bumped);
     let [q, qmin, qmax] = q;
     println!(
         "{name:44} {bits:.4} bits/key  build {build:7.1} ns/key [min {bmin:.1} max {bmax:.1}]  query {q:6.1} ns [min {qmin:.1} max {qmax:.1}]{}  bumped {bumped:.2}%{}",
-        batched.map_or(String::new(), |[q, min, max]| format!(
-            "  batched {q:.2} ns [min {min:.2} max {max:.2}]"
+        streamed.map_or(String::new(), |[q, min, max]| format!(
+            "  streamed {q:.2} ns [min {min:.2} max {max:.2}]"
         )),
         e.extra
     );
     eprintln!(
         "CSV,{name},{n},{bits:.4},{build:.1},{q:.1},{qmin:.1},{qmax:.1},{bmin:.1},{bmax:.1},{bumped:.2},{}",
-        batched.map_or(",,".to_string(), |[q, min, max]| format!(
+        streamed.map_or(",,".to_string(), |[q, min, max]| format!(
             "{q:.2},{min:.2},{max:.2}"
         ))
     );
@@ -376,7 +376,7 @@ fn ref_run_h<
         bumped: 100.0 * bumped as f64 / keys.len() as f64,
         extra: String::new(),
         bench: Box::new(move |q, r, _| single(&f, keys, q, r, sequential, |f, k| f.get(&k))),
-        batched: false,
+        streamed: false,
     }
 }
 
@@ -464,9 +464,9 @@ fn ptr_run<'a>(
                 build,
                 bumped: 0.0,
                 extra: format!("  remapped {:.2}%", 100.0 * remapped as f64 / n as f64),
-                bench: Box::new(move |q, r, batched| {
-                    if batched {
-                        query_slices(keys, q, r, usize::MAX >> 1, |s| {
+                bench: Box::new(move |q, r, stream| {
+                    if stream {
+                        streamed(&f, keys, q, r, |f, s| {
                             f.index_stream::<PTR_LOOKAHEAD, _>(s)
                                 .fold(0, usize::wrapping_add)
                         })
@@ -474,7 +474,7 @@ fn ptr_run<'a>(
                         single(&f, keys, q, r, sequential, |f, k| f.index(&k))
                     }
                 }),
-                batched: sequential,
+                streamed: sequential,
             }
         }};
     }
@@ -520,7 +520,7 @@ fn sux_run_u<'a>(keys: &'a [u64], b: PHastRBuilder, a: &Args, name: &str) -> Ent
     }
 }
 
-/// Verifies that a function is a bijection and that batched queries return
+/// Verifies that a function is a bijection and that streamed queries return
 /// the values of single queries, counts the bumped keys, and returns the
 /// entry for the function.
 macro_rules! sux_entry {
@@ -528,21 +528,17 @@ macro_rules! sux_entry {
         let (keys, f, build, a, name) = ($keys, $f, $build, $a, $name);
         let bits = f.mem_size(SizeFlags::default()) as f64 * 8.0 / keys.len() as f64;
         let mut seen = vec![false; keys.len()];
-        let mut values = vec![0; a.batch];
-        for keys in keys.chunks(a.batch) {
-            let values = &mut values[..keys.len()];
-            f.get_batch(keys, values);
-            for (k, &v) in keys.iter().zip(&*values) {
-                assert_eq!(v, f.get(*k));
-                assert!(!seen[v], "duplicate output {v}");
-                seen[v] = true;
-            }
+        for (k, v) in keys.iter().zip(f.get_stream(keys)) {
+            assert_eq!(v, f.get(*k));
+            assert!(!seen[v], "duplicate output {v}");
+            seen[v] = true;
         }
+        // This fails also if the stream is shorter than the slice of keys
+        assert!(seen.iter().all(|&x| x));
         drop(seen);
         let bumped = keys.iter().filter(|&&k| f.is_bumped(k)).count();
         let extra = format!("  levels {}", f.num_levels());
         let sequential = a.order == "sequential";
-        let batch = a.batch;
         Entry {
             name: name.to_string(),
             n: keys.len(),
@@ -550,19 +546,16 @@ macro_rules! sux_entry {
             build,
             bumped: 100.0 * bumped as f64 / keys.len() as f64,
             extra,
-            bench: Box::new(move |q, r, batched| {
-                if batched {
-                    let mut values = vec![0; batch];
-                    query_slices(keys, q, r, batch, |s| {
-                        let values = &mut values[..s.len()];
-                        f.get_batch(s, values);
-                        values.iter().fold(0, |a, &v| a.wrapping_add(v))
+            bench: Box::new(move |q, r, stream| {
+                if stream {
+                    streamed(&f, keys, q, r, |f, s| {
+                        f.get_stream(s).fold(0, usize::wrapping_add)
                     })
                 } else {
                     single(&f, keys, q, r, sequential, |f, k| f.get(k))
                 }
             }),
-            batched: sequential,
+            streamed: sequential,
         }
     }};
 }
@@ -614,7 +607,6 @@ fn main() {
         "unknown order {}",
         a.order
     );
-    assert!(a.batch > 0, "batches cannot be empty");
     let keys: Vec<u64> = (0..a.n as u64)
         .map(|i| {
             (i + a.key_seed.wrapping_mul(1 << 40)).wrapping_mul(0x9e3779b97f4a7c15) ^ 0x1234567
@@ -677,7 +669,7 @@ fn main() {
             let e = std::slice::from_ref(&e);
             let t = rounds(e, repeats, a.queries, false);
             let b = rounds(e, repeats, a.queries, true);
-            report(&e[0], best(&t[0]), e[0].batched.then(|| best(&b[0])));
+            report(&e[0], best(&t[0]), e[0].streamed.then(|| best(&b[0])));
         } else {
             entries.push(e);
         }
@@ -685,9 +677,9 @@ fn main() {
     if a.interleave > 0 {
         let median = |t: &Vec<f64>| [t[t.len() / 2], t[0], t[t.len() - 1]];
         let single = rounds(&entries, a.interleave as u64, a.queries, false);
-        let batched = rounds(&entries, a.interleave as u64, a.queries, true);
-        for ((e, t), b) in entries.iter().zip(&single).zip(&batched) {
-            report(e, median(t), e.batched.then(|| median(b)));
+        let streamed = rounds(&entries, a.interleave as u64, a.queries, true);
+        for ((e, t), b) in entries.iter().zip(&single).zip(&streamed) {
+            report(e, median(t), e.streamed.then(|| median(b)));
         }
     }
 }

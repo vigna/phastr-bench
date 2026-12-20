@@ -64,9 +64,9 @@ def configuration(c):
 def fmt(x, digits):
     return '--' if x is None else f'{x:.{digits}f}'
 
-# A row has the fields of the CSV of cmp; the last three are None if batched
+# A row has the fields of the CSV of cmp; the last three are None if streamed
 # queries are not available (or if the file was written before they were added)
-Row = collections.namedtuple('Row', 'bits build query qmin qmax bmin bmax bumped batched bamin bamax',
+Row = collections.namedtuple('Row', 'bits build query qmin qmax bmin bmax bumped streamed smin smax',
                              defaults=(None,) * 3)
 
 def load(file):
@@ -95,11 +95,11 @@ for n, groups, multi in ((10**7, (T8, T10), False), (10**8, (L8, L10), True), (1
         print(r'\begin{tabular}{llrrrrr}' '\n' r'\toprule' '\n'
               r'& & & \multicolumn{2}{c}{build [ns/key]} & \multicolumn{2}{c}{query [ns]} \\' '\n'
               r'\cmidrule(lr){4-5}\cmidrule(lr){6-7}' '\n'
-              rf'Method & Configuration & bits/key & 1 thread & {mt} threads & single & batched \\')
+              rf'Method & Configuration & bits/key & 1 thread & {mt} threads & single & streamed \\')
     else:
         print(r'\begin{tabular}{llrrrr}' '\n' r'\toprule' '\n'
               r'& & & & \multicolumn{2}{c}{query [ns]} \\' '\n' r'\cmidrule(lr){5-6}' '\n'
-              r'Method & Configuration & bits/key & build [ns/key] & single & batched \\')
+              r'Method & Configuration & bits/key & build [ns/key] & single & streamed \\')
     for g in groups:
         print(r'\midrule')
         for i, c in enumerate(g):
@@ -109,7 +109,7 @@ for n, groups, multi in ((10**7, (T8, T10), False), (10**8, (L8, L10), True), (1
             cells = [method(c[0]), configuration(c), fmt(r1 and r1.bits, 3), fmt(r1 and r1.build, 0)]
             if multi:
                 cells.append(fmt(rt and rt.build, 1))
-            cells += [fmt(r1 and r1.query, 1), fmt(r1 and r1.batched, 1)]
+            cells += [fmt(r1 and r1.query, 1), fmt(r1 and r1.streamed, 1)]
             print(' & '.join(cells) + r' \\')
     print(r'\bottomrule' '\n' r'\end{tabular}')
 
@@ -149,8 +149,8 @@ for c in T8 + T10:
         if rt is not None:
             b += f' / {rt.build:.1f} [{rt.bmin:.1f}-{rt.bmax:.1f}]'
         q = f'{r1.query:.1f} [{r1.qmin:.1f}-{r1.qmax:.1f}]'
-        if r1.batched is not None:
-            q += f', batched {r1.batched:.2f} [{r1.bamin:.2f}-{r1.bamax:.2f}]'
+        if r1.streamed is not None:
+            q += f', streamed {r1.streamed:.2f} [{r1.smin:.2f}-{r1.smax:.2f}]'
         out.append(f'n={n}: build {b}, query {q}')
     print(f'%   {name(c)}: ' + '; '.join(out))
 

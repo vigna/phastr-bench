@@ -26,7 +26,9 @@ def label(name):
     m = re.match(r'(\d+):(\d+):([\d.]+)', name)
     return rf'\PHastR, $\lambda={float(m.group(3)):g}$'
 
-# Query time of the keys of the first level and of all keys
+# Query time of the keys of the first level and of all keys (minima over the
+# rounds; logs without the times of all rounds, such as that of December 2026,
+# contain medians)
 split = collections.OrderedDict()
 for line in open(f'{d}/qsplit.txt'):
     m = re.match(r'(\d+) (\S+)(?: u8)?\s+all\s+([\d.]+) ns\s+fast\s+([\d.]+) ns\s+slow\s+([\d.]+) ns\s+bumped ([\d.]+)%', line)
@@ -64,12 +66,13 @@ for name, v in split.items():
     print('% ', label(name), ' '.join(f'{n}: {(v[n][1] - v[n][0]) / (v[n][2] / 100):.0f}' for n in all_sizes if n in v))
 
 # Construction: threads (one CSV line of cmp per structure, number of keys
-# and number of threads) and memory
+# and number of threads; the time is the minimum over the constructions) and
+# memory
 scaling = collections.OrderedDict()
 for line in open(f'{d}/scaling.txt'):
     n, t, csv = line.split(maxsplit=2)
     p = csv.strip().split(',')
-    scaling.setdefault(label(p[1]), {})[(int(n), int(t))] = float(p[4])
+    scaling.setdefault(label(p[1]), {})[(int(n), int(t))] = float(p[8])
 memory = {}
 cur = None
 for line in open(f'{d}/memory.txt'):

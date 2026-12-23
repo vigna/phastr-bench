@@ -5,11 +5,11 @@
 # Single-threaded runs, pinned to a core: for each number of keys and each
 # seed width, one process builds the sweeps of the expected bucket size of
 # configs.sh (which contain the configurations of the tables), and times
-# queries in 9 interleaved rounds of 2*10^6 sequential queries (medians,
-# with minimum and maximum); then, in other 9 rounds, streamed queries, for the
+# queries in 9 interleaved rounds of 2*10^6 sequential queries (median,
+# minimum and maximum: the paper uses the minimum); then, in other 9 rounds, streamed queries, for the
 # structures that support them (see cmp). Then the configurations of the tables are built
 # with several threads (construction time only). Construction times are
-# medians of BUILDS constructions (by default 3 up to 10^8 keys and 1 above).
+# reported in the same way over BUILDS constructions (by default 3 up to 10^8 keys and 1 above).
 # Above 10^9 keys only the configurations of the tables are built.
 #
 # On an m8a.metal-24xl this takes about four hours and three quarters, one

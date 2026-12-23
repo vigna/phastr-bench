@@ -33,7 +33,8 @@ struct Args {
     n: usize,
     #[arg(short, long, default_value_t = 5_000_000)]
     queries: usize,
-    /// Number of interleaved rounds (medians are reported)
+    /// Number of interleaved rounds (minima are reported, followed by the
+    /// times of all rounds)
     #[arg(short, long, default_value_t = 9)]
     repeats: usize,
     /// Measure just this set of keys (0: all, 1: first level, 2: bumped),
@@ -203,7 +204,8 @@ fn main() {
     // in turn, so that (with more than one structure) every measurement
     // follows that of another structure, as in cmp; measuring the sets of a
     // structure one after the other would let the first-level keys find in
-    // the cache the seeds read by the previous set. We report medians
+    // the cache the seeds read by the previous set. We report minima, and
+    // then the times of all rounds, in order
     let mut times = vec![[const { Vec::new() }; 3]; entries.len()];
     for r in 0..a.repeats as u64 {
         for set in 0..3 {
@@ -216,13 +218,15 @@ fn main() {
             }
         }
     }
-    for (times, (name, beta, _)) in times.iter_mut().zip(&entries) {
-        let [all, fast, slow] = std::array::from_fn(|set| {
-            times[set].sort_by(f64::total_cmp);
-            times[set][times[set].len() / 2]
+    for (times, (name, beta, _)) in times.iter().zip(&entries) {
+        let [all, fast, slow] =
+            std::array::from_fn(|set| times[set].iter().copied().fold(f64::INFINITY, f64::min));
+        let [all_rounds, fast_rounds, slow_rounds] = std::array::from_fn(|set| {
+            let t: Vec<String> = times[set].iter().map(|t| format!("{t:.2}")).collect();
+            t.join(",")
         });
         println!(
-            "{name:28} all {all:6.2} ns  fast {fast:6.2} ns  slow {slow:6.2} ns  bumped {:.2}%  (fast + beta * (slow - fast) = {:.2})",
+            "{name:28} all {all:6.2} ns  fast {fast:6.2} ns  slow {slow:6.2} ns  bumped {:.2}%  (fast + beta * (slow - fast) = {:.2})  rounds: all {all_rounds} fast {fast_rounds} slow {slow_rounds}",
             100.0 * beta,
             fast + beta * (slow - fast)
         );

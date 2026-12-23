@@ -6,8 +6,8 @@ number of layouts (from ablation.csv and ablation-generic.csv, whose
 specialized queries with the expected bucket size that minimizes space come
 from run.csv). Each table is printed as a tabular environment, preceded by
 its label; tables whose files or sizes are missing are skipped, and missing
-values are printed as --. Per-size construction times and the range of
-query times, and, if spread.csv is present, the mean and standard deviation
+values are printed as --. Times are minima over the repetitions; per-size
+construction and query times with their median and maximum, and, if spread.csv is present, the mean and standard deviation
 of space and bumped keys over its key sets, are printed as LaTeX comments.
 Usage: tables.py <directory written by redo.sh>"""
 import sys, os, collections, statistics
@@ -106,10 +106,10 @@ for n, groups, multi in ((10**7, (T8, T10), False), (10**8, (L8, L10), True), (1
             if c[0] == 'r' and g[i - 1][0] != 'r':
                 print(r'\addlinespace')
             r1, rt = run.get((1, name(c), n)), run.get((mt, name(c), n))
-            cells = [method(c[0]), configuration(c), fmt(r1 and r1.bits, 3), fmt(r1 and r1.build, 0)]
+            cells = [method(c[0]), configuration(c), fmt(r1 and r1.bits, 3), fmt(r1 and r1.bmin, 0)]
             if multi:
-                cells.append(fmt(rt and rt.build, 1))
-            cells += [fmt(r1 and r1.query, 1), fmt(r1 and r1.streamed, 1)]
+                cells.append(fmt(rt and rt.bmin, 1))
+            cells += [fmt(r1 and r1.qmin, 1), fmt(r1 and r1.smin, 1)]
             print(' & '.join(cells) + r' \\')
     print(r'\bottomrule' '\n' r'\end{tabular}')
 
@@ -132,8 +132,8 @@ if ablation and generic:
             r = a or gen
             spec = (a or run.get(k)) if layouts == 4 else None
             cells = [rf'$S={s}$, $L={slice_len(s)}$, $\lambda={lam:g}$, $R={layouts}$',
-                     fmt(r and r.bits, 3), fmt(r and r.bumped, 2), fmt(r and r.build, 0),
-                     fmt(gen and gen.query, 1), fmt(spec and spec.query, 1)]
+                     fmt(r and r.bits, 3), fmt(r and r.bumped, 2), fmt(r and r.bmin, 0),
+                     fmt(gen and gen.qmin, 1), fmt(spec and spec.qmin, 1)]
             print(' & '.join(cells) + r' \\')
     print(r'\bottomrule' '\n' r'\end{tabular}')
 

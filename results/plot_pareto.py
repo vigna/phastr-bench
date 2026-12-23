@@ -2,7 +2,8 @@
 """Space/time trade-off plots from the CSV written by run.sh: prints the
 pgfplots code of a figure with the single-threaded rows and a row of two
 panels for each key set, space vs query time and space vs construction
-time, with one shared legend (leg:pareto). The configurations of each
+time, with one shared legend (leg:pareto). Times are minima over the
+repetitions. The configurations of each
 structure are joined along their sweep of expected bucket sizes; PHast+
 with wrapping is plotted only with multipliers 3 and 7, and the two variants
 of PtrHash, which do not depend on the seed width, are single points. The
@@ -32,9 +33,9 @@ PTR = 99
 series = collections.defaultdict(lambda: collections.defaultdict(list))
 for line in open(csv):
     p = line.strip().split(',')
-    if len(p) < 7 or p[0] != '1':
+    if len(p) < 12 or p[0] != '1':
         continue
-    n, name, bits, build, query = int(p[3]), p[2], float(p[4]), float(p[5]), float(p[6])
+    n, name, bits, build, query = int(p[3]), p[2], float(p[4]), float(p[9]), float(p[7])
     m = re.match(r'ref (\w+) S=(\d+) l=([\d.]+)', name)
     if m:
         c, s, l = m.groups()
